@@ -105,22 +105,22 @@ jobs:
           pkgutil --check-signature "$RUNNER_TEMP/macports.pkg"
           sudo installer -pkg "$RUNNER_TEMP/macports.pkg" -target /
           sudo /opt/local/bin/port -b selfupdate
-          sudo /opt/local/bin/port -b install meson ninja glslang cmake llvm-20 spirv-llvm-translator-20 spirv-tools pkgconfig python314
+          sudo /opt/local/bin/port -b install meson ninja glslang cmake llvm-21 clang-21 spirv-llvm-translator-21 libclc-21 spirv-tools pkgconfig python314 py314-mako py314-yaml py314-packaging
           export PATH="/opt/local/bin:$PATH"
-          /opt/local/bin/python3.14 -m venv "$HOME/.venvs/mesa"
-          "$HOME/.venvs/mesa/bin/python" -m pip install --only-binary=:all: Mako PyYAML packaging
-          LLVM_CONFIG=/opt/local/libexec/llvm-20/bin/llvm-config
-          "$LLVM_CONFIG" --version | grep '^20\.'
+          /opt/local/bin/python3.14 -m venv --system-site-packages "$HOME/.venvs/mesa"
+          "$HOME/.venvs/mesa/bin/python" -c "import mako, yaml, packaging"
+          LLVM_CONFIG=/opt/local/libexec/llvm-21/bin/llvm-config
+          "$LLVM_CONFIG" --version | grep '^21\.'
           PC="$(find /opt/local -name 'LLVMSPIRVLib.pc' -print -quit)"
           test -n "$PC"
           export PKG_CONFIG_PATH="$(dirname "$PC")"
-          pkg-config --modversion LLVMSPIRVLib | grep '^20\.'
-          python3 - <<'PY'
+          pkg-config --modversion LLVMSPIRVLib | grep '^21\.'
+          /opt/local/bin/python3.14 - <<'PY'
           import os, pathlib
           p=pathlib.Path('userland/scripts/env.sh')
           p.write_text(p.read_text().replace('/Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk',os.environ['SDKROOT']))
           p=pathlib.Path('userland/scripts/build_host_clc.sh')
-          p.write_text(p.read_text().replace('$HOME/.local/nvgfx-llvm/lib/pkgconfig',os.environ['PKG_CONFIG_PATH']))
+          p.write_text(p.read_text().replace('/opt/local/libexec/llvm-20/bin/llvm-config','/opt/local/libexec/llvm-21/bin/llvm-config').replace('$HOME/.local/nvgfx-llvm/lib/pkgconfig',os.environ['PKG_CONFIG_PATH']+':/opt/local/lib/pkgconfig:/opt/local/libexec/llvm-21/lib/pkgconfig'))
           PY
           echo "/opt/local/bin" >> "$GITHUB_PATH"
       - name: Fetch pinned DRM and Mesa sources and apply patches
