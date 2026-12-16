@@ -1,0 +1,153 @@
+name: XeGfx 0.0.48 Intel graphics build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 972d75a30c1bc95c6b68987190072840de1d6b02
+          persist-credentials: false
+      - name: Select SDK and verify Intel runner
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$(uname -m)" = x86_64
+          sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+          SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          test "$(xcrun --sdk macosx --show-sdk-version)" = 15.5
+          echo "SDKROOT=$SDK" >> "$GITHUB_ENV"
+          echo "XEGFX_OUT=$HOME/src/XeGfx-build" >> "$GITHUB_ENV"
+          echo "OUTROOT=$HOME/src/XeGfx-build/kexts" >> "$GITHUB_ENV"
+          mkdir -p "$HOME/src/deps" "$HOME/src/xe-userland" "$RUNNER_TEMP/package"
+          git rev-parse HEAD > "$RUNNER_TEMP/package/source-commit.txt"
+      - name: Build accelerator and Metal plugin
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch 615.78.08 https://github.com/NVIDIA/open-gpu-kernel-modules.git "$HOME/src/deps/open-gpu-615.78.08"
+          git clone --depth 1 --branch v1.4.328 https://github.com/KhronosGroup/Vulkan-Headers.git "$HOME/src/deps/Vulkan-Headers"
+          bash build/build_xegfxaccel.sh
+          bash build/build_xegfxagdc.sh
+          bash build/build_nmintelfb.sh
+          RELEASE=1 bash build/build_plugin.sh
+      - name: Build shader translator
+        shell: bash
+        run: |
+          set -euxo pipefail
+          rustup toolchain install stable
+          rustup default stable
+          # Upstream script compares against a local reference binary unavailable on CI.
+          # Build the same wrapper and report exports without claiming reference parity.
+          O="$XEGFX_OUT/xlate"
+          mkdir -p "$O"
+          cargo build --release --manifest-path translator/wrapper/Cargo.toml --target-dir "$O/target"
+          cp "$O/target/release/libnvmtl_translate.dylib" "$O/"
+          strip -S "$O/libnvmtl_translate.dylib"
+          install_name_tool -id @rpath/libnvmtl_translate.dylib "$O/libnvmtl_translate.dylib"
+          codesign -f -s - "$O/libnvmtl_translate.dylib"
+          nm -gU "$O/libnvmtl_translate.dylib" > "$RUNNER_TEMP/package/translator-exports.txt"
+      - name: Install userland build dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          brew install meson ninja glslang cmake llvm@20 spirv-llvm-translator spirv-tools pkgconf python@3.14
+          PY="$(brew --prefix python@3.14)/bin/python3.14"
+          "$PY" -m venv "$HOME/.venvs/mesa"
+          "$HOME/.venvs/mesa/bin/python" -m pip install Mako PyYAML packaging
+          # Adapt upstream developer-local tool paths to this runner only.
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          prefix=subprocess.check_output(['brew','--prefix'],text=True).strip()
+          llvm=subprocess.check_output(['brew','--prefix','llvm@20'],text=True).strip()
+          spirv=subprocess.check_output(['brew','--prefix','spirv-llvm-translator'],text=True).strip()
+          p=pathlib.Path('userland/scripts/env.sh')
+          p.write_text(p.read_text().replace('/opt/local/bin',prefix+'/bin').replace('/Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk',os.environ['SDKROOT']))
+          p=pathlib.Path('userland/scripts/build_host_clc.sh')
+          p.write_text(p.read_text().replace('/opt/local/libexec/llvm-20/bin/llvm-config',llvm+'/bin/llvm-config').replace('$HOME/.local/nvgfx-llvm/lib/pkgconfig',spirv+'/lib/pkgconfig'))
+          PY
+          "$(brew --prefix llvm@20)/bin/llvm-config" --version
+      - name: Fetch pinned DRM and Mesa sources and apply patches
+        shell: bash
+        run: |
+          set -euxo pipefail
+          X="$HOME/src/xe-userland"
+          fetch_sha() {
+            git init "$1"
+            git -C "$1" remote add origin "$2"
+            git -C "$1" fetch --depth 1 origin "$3"
+            git -C "$1" checkout --detach FETCH_HEAD
+            test "$(git -C "$1" rev-parse HEAD)" = "$3"
+          }
+          fetch_sha "$X/drm" https://gitlab.freedesktop.org/mesa/drm.git b97cbde15c5c3abfe44d78e8f57139e50f612fec
+          fetch_sha "$X/mesa" https://gitlab.freedesktop.org/mesa/mesa.git bffd91947efc1932da99aca69fc540d6d4201b0c
+          for p in libdrm-macos libdrm-xegfx; do
+            git -C "$X/drm" apply --check "$GITHUB_WORKSPACE/userland/patches/$p.patch"
+            git -C "$X/drm" apply "$GITHUB_WORKSPACE/userland/patches/$p.patch"
+          done
+          for p in mesa-macos mesa-xegfx; do
+            git -C "$X/mesa" apply --check "$GITHUB_WORKSPACE/userland/patches/$p.patch"
+            git -C "$X/mesa" apply "$GITHUB_WORKSPACE/userland/patches/$p.patch"
+          done
+          git clone --depth 1 --branch v1.4.328 https://github.com/KhronosGroup/Vulkan-Headers.git "$X/Vulkan-Headers"
+          git clone --depth 1 --branch v1.4.328 https://github.com/KhronosGroup/Vulkan-Loader.git "$X/Vulkan-Loader"
+          mkdir -p "$X/sdk-pc"
+          printf 'Name: expat\nDescription: macOS SDK expat\nVersion: 2.7.1\nLibs: -lexpat\nCflags:\n' > "$X/sdk-pc/expat.pc"
+      - name: Build libdrm, Mesa ANV and Vulkan loader
+        shell: bash
+        run: |
+          set -euxo pipefail
+          bash userland/scripts/build_libdrm.sh
+          bash userland/scripts/build_host_clc.sh
+          MACOSX_DEPLOYMENT_TARGET=14.4 bash userland/scripts/build_mesa.sh
+          bash userland/scripts/build_loader.sh
+      - name: Package x86_64 outputs and notices
+        shell: bash
+        run: |
+          set -euxo pipefail
+          X="$HOME/src/xe-userland"
+          P="$RUNNER_TEMP/package"
+          mkdir -p "$P/kexts" "$P/lib" "$P/plugin" "$P/tools"
+          for k in XeGfxAccel/26/XeGfxAccel XeGfxAGDC/XeGfxAGDC NMIntelFB/NMIntelFB; do
+            ditto "$OUTROOT/$k.kext" "$P/kexts/$(basename "$k").kext"
+          done
+          cp "$XEGFX_OUT/plugin/NVMTLDriver" "$P/plugin/"
+          cp "$XEGFX_OUT/xlate/libnvmtl_translate.dylib" "$P/lib/"
+          cp -L "$X/prefix/lib/libdrm.2.dylib" "$X/prefix/lib/libvulkan_intel.dylib" "$X/loader-prefix/lib/libvulkan.dylib" "$P/lib/"
+          install_name_tool -id @loader_path/libdrm.2.dylib "$P/lib/libdrm.2.dylib"
+          install_name_tool -id @loader_path/libvulkan_intel.dylib -change "$X/prefix/lib/libdrm.2.dylib" @loader_path/libdrm.2.dylib "$P/lib/libvulkan_intel.dylib"
+          install_name_tool -id @loader_path/libvulkan.dylib "$P/lib/libvulkan.dylib"
+          for f in "$P/lib/"*.dylib; do codesign -f -s - "$f"; done
+          glslangValidator -V --target-env vulkan1.3 userland/tools/fill.comp -o "$RUNNER_TEMP/fill.spv"
+          spirv-val "$RUNNER_TEMP/fill.spv"
+          xxd -i -n fill_spv "$RUNNER_TEMP/fill.spv" > "$RUNNER_TEMP/fill_spv.h"
+          clang -arch x86_64 -I"$RUNNER_TEMP" -I"$X/loader-prefix/include" userland/tools/vkprobe.c -L"$X/loader-prefix/lib" -lvulkan -Wl,-rpath,@executable_path/../lib -o "$P/tools/vkprobe"
+          clang -arch x86_64 -I"$X/prefix/include" -I"$X/prefix/include/libdrm" userland/tools/drmlist.c -L"$X/prefix/lib" -ldrm -Wl,-rpath,@executable_path/../lib -o "$P/tools/drmlist"
+          for f in "$P/tools/"*; do
+            for dep in $(otool -L "$f" | awk 'NR>1 {print $1}'); do
+              case "$dep" in "$X/"*) install_name_tool -change "$dep" "@executable_path/../lib/$(basename "$dep")" "$f";; esac
+            done
+            codesign -f -s - "$f"
+          done
+          printf '{"file_format_version":"1.0.1","ICD":{"library_path":"./lib/libvulkan_intel.dylib","api_version":"1.4.363","library_arch":"64"}}\n' > "$P/intel_icd.json"
+          cp LICENSE NOTICE "$P/"
+          ditto licenses "$P/licenses"
+          cp translator/LICENSE "$P/licenses/translator-LICENSE"
+          find "$P" -type f -exec file {} \; > "$RUNNER_TEMP/file-report.txt"
+          cp "$RUNNER_TEMP/file-report.txt" "$P/"
+          for f in "$P/lib/"*.dylib "$P/plugin/NVMTLDriver" "$P/tools/"* "$P/kexts/"*.kext/Contents/MacOS/*; do
+            lipo -verify_arch x86_64 "$f"
+          done
+          (cd "$P"; find . -type f ! -name SHA256SUMS -exec shasum -a 256 {} \; > SHA256SUMS)
+          ditto -c -k --keepParent "$P" "$RUNNER_TEMP/XeGfx-0.0.48-x86_64.zip"
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XeGfx-0.0.48-x86_64
+          path: ${{ runner.temp }}/XeGfx-0.0.48-x86_64.zip
+          retention-days: 3
+          if-no-files-found: error
