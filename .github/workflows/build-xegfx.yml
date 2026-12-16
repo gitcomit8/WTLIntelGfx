@@ -1,12 +1,12 @@
-name: XeGfx 0.0.48 Intel graphics build
+name: XeGfx 0.0.48 Intel graphics build (binary dependencies)
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  build:
+  accelerator:
     runs-on: macos-15-intel
-    timeout-minutes: 180
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -51,26 +51,78 @@ jobs:
           install_name_tool -id @rpath/libnvmtl_translate.dylib "$O/libnvmtl_translate.dylib"
           codesign -f -s - "$O/libnvmtl_translate.dylib"
           nm -gU "$O/libnvmtl_translate.dylib" > "$RUNNER_TEMP/package/translator-exports.txt"
-      - name: Install userland build dependencies
+      - name: Package x86_64 outputs and notices
         shell: bash
         run: |
           set -euxo pipefail
-          brew install meson ninja glslang cmake llvm@20 spirv-llvm-translator spirv-tools pkgconf python@3.14
-          PY="$(brew --prefix python@3.14)/bin/python3.14"
-          "$PY" -m venv "$HOME/.venvs/mesa"
-          "$HOME/.venvs/mesa/bin/python" -m pip install Mako PyYAML packaging
-          # Adapt upstream developer-local tool paths to this runner only.
+          X="$HOME/src/xe-userland"
+          P="$RUNNER_TEMP/package"
+          mkdir -p "$P/kexts" "$P/lib" "$P/plugin"
+          for k in XeGfxAccel/26/XeGfxAccel XeGfxAGDC/XeGfxAGDC NMIntelFB/NMIntelFB; do
+            ditto "$OUTROOT/$k.kext" "$P/kexts/$(basename "$k").kext"
+          done
+          cp "$XEGFX_OUT/plugin/NVMTLDriver" "$P/plugin/"
+          cp "$XEGFX_OUT/xlate/libnvmtl_translate.dylib" "$P/lib/"
+          cp LICENSE NOTICE "$P/"
+          ditto licenses "$P/licenses"
+          cp translator/LICENSE "$P/licenses/translator-LICENSE"
+          for f in "$P/lib/"*.dylib "$P/plugin/NVMTLDriver" "$P/kexts/"*.kext/Contents/MacOS/*; do lipo -verify_arch x86_64 "$f"; done
+          (cd "$P"; find . -type f ! -name SHA256SUMS -exec shasum -a 256 {} \; > SHA256SUMS)
+          ditto -c -k --keepParent "$P" "$RUNNER_TEMP/XeGfx-accelerator.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XeGfx-0.0.48-accelerator-x86_64
+          path: ${{ runner.temp }}/XeGfx-accelerator.zip
+          retention-days: 3
+          if-no-files-found: error
+  vulkan:
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 972d75a30c1bc95c6b68987190072840de1d6b02
+          persist-credentials: false
+      - name: Select SDK and verify Intel runner
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$(uname -m)" = x86_64
+          sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+          SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          test "$(xcrun --sdk macosx --show-sdk-version)" = 15.5
+          echo "SDKROOT=$SDK" >> "$GITHUB_ENV"
+          echo "XEGFX_OUT=$HOME/src/XeGfx-build" >> "$GITHUB_ENV"
+          echo "OUTROOT=$HOME/src/XeGfx-build/kexts" >> "$GITHUB_ENV"
+          mkdir -p "$HOME/src/deps" "$HOME/src/xe-userland" "$RUNNER_TEMP/package"
+          git rev-parse HEAD > "$RUNNER_TEMP/package/source-commit.txt"
+      - name: Install precompiled MacPorts dependencies only
+        timeout-minutes: 25
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fL --retry 3 https://distfiles.macports.org/MacPorts/MacPorts-2.11.6-15-Sequoia.pkg -o "$RUNNER_TEMP/macports.pkg"
+          pkgutil --check-signature "$RUNNER_TEMP/macports.pkg"
+          sudo installer -pkg "$RUNNER_TEMP/macports.pkg" -target /
+          sudo /opt/local/bin/port -b selfupdate
+          sudo /opt/local/bin/port -b install meson ninja glslang cmake llvm-20 spirv-llvm-translator-20 spirv-tools pkgconfig python314
+          export PATH="/opt/local/bin:$PATH"
+          /opt/local/bin/python3.14 -m venv "$HOME/.venvs/mesa"
+          "$HOME/.venvs/mesa/bin/python" -m pip install --only-binary=:all: Mako PyYAML packaging
+          LLVM_CONFIG=/opt/local/libexec/llvm-20/bin/llvm-config
+          "$LLVM_CONFIG" --version | grep '^20\.'
+          PC="$(find /opt/local -name 'LLVMSPIRVLib.pc' -print -quit)"
+          test -n "$PC"
+          export PKG_CONFIG_PATH="$(dirname "$PC")"
+          pkg-config --modversion LLVMSPIRVLib | grep '^20\.'
           python3 - <<'PY'
-          import os, pathlib, subprocess
-          prefix=subprocess.check_output(['brew','--prefix'],text=True).strip()
-          llvm=subprocess.check_output(['brew','--prefix','llvm@20'],text=True).strip()
-          spirv=subprocess.check_output(['brew','--prefix','spirv-llvm-translator'],text=True).strip()
+          import os, pathlib
           p=pathlib.Path('userland/scripts/env.sh')
-          p.write_text(p.read_text().replace('/opt/local/bin',prefix+'/bin').replace('/Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk',os.environ['SDKROOT']))
+          p.write_text(p.read_text().replace('/Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk',os.environ['SDKROOT']))
           p=pathlib.Path('userland/scripts/build_host_clc.sh')
-          p.write_text(p.read_text().replace('/opt/local/libexec/llvm-20/bin/llvm-config',llvm+'/bin/llvm-config').replace('$HOME/.local/nvgfx-llvm/lib/pkgconfig',spirv+'/lib/pkgconfig'))
+          p.write_text(p.read_text().replace('$HOME/.local/nvgfx-llvm/lib/pkgconfig',os.environ['PKG_CONFIG_PATH']))
           PY
-          "$(brew --prefix llvm@20)/bin/llvm-config" --version
+          echo "/opt/local/bin" >> "$GITHUB_PATH"
       - name: Fetch pinned DRM and Mesa sources and apply patches
         shell: bash
         run: |
@@ -112,11 +164,6 @@ jobs:
           X="$HOME/src/xe-userland"
           P="$RUNNER_TEMP/package"
           mkdir -p "$P/kexts" "$P/lib" "$P/plugin" "$P/tools"
-          for k in XeGfxAccel/26/XeGfxAccel XeGfxAGDC/XeGfxAGDC NMIntelFB/NMIntelFB; do
-            ditto "$OUTROOT/$k.kext" "$P/kexts/$(basename "$k").kext"
-          done
-          cp "$XEGFX_OUT/plugin/NVMTLDriver" "$P/plugin/"
-          cp "$XEGFX_OUT/xlate/libnvmtl_translate.dylib" "$P/lib/"
           cp -L "$X/prefix/lib/libdrm.2.dylib" "$X/prefix/lib/libvulkan_intel.dylib" "$X/loader-prefix/lib/libvulkan.dylib" "$P/lib/"
           install_name_tool -id @loader_path/libdrm.2.dylib "$P/lib/libdrm.2.dylib"
           install_name_tool -id @loader_path/libvulkan_intel.dylib -change "$X/prefix/lib/libdrm.2.dylib" @loader_path/libdrm.2.dylib "$P/lib/libvulkan_intel.dylib"
@@ -139,15 +186,14 @@ jobs:
           cp translator/LICENSE "$P/licenses/translator-LICENSE"
           find "$P" -type f -exec file {} \; > "$RUNNER_TEMP/file-report.txt"
           cp "$RUNNER_TEMP/file-report.txt" "$P/"
-          for f in "$P/lib/"*.dylib "$P/plugin/NVMTLDriver" "$P/tools/"* "$P/kexts/"*.kext/Contents/MacOS/*; do
+          for f in "$P/lib/"*.dylib "$P/tools/"*; do
             lipo -verify_arch x86_64 "$f"
           done
           (cd "$P"; find . -type f ! -name SHA256SUMS -exec shasum -a 256 {} \; > SHA256SUMS)
-          ditto -c -k --keepParent "$P" "$RUNNER_TEMP/XeGfx-0.0.48-x86_64.zip"
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+          ditto -c -k --keepParent "$P" "$RUNNER_TEMP/XeGfx-vulkan.zip"
+      - uses: actions/upload-artifact@v4
         with:
-          name: XeGfx-0.0.48-x86_64
-          path: ${{ runner.temp }}/XeGfx-0.0.48-x86_64.zip
+          name: XeGfx-0.0.48-vulkan-x86_64
+          path: ${{ runner.temp }}/XeGfx-vulkan.zip
           retention-days: 3
           if-no-files-found: error
