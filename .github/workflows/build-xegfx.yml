@@ -66,7 +66,7 @@ jobs:
           cp LICENSE NOTICE "$P/"
           ditto licenses "$P/licenses"
           cp translator/LICENSE "$P/licenses/translator-LICENSE"
-          for f in "$P/lib/"*.dylib "$P/plugin/NVMTLDriver" "$P/kexts/"*.kext/Contents/MacOS/*; do lipo -verify_arch x86_64 "$f"; done
+          for f in "$P/lib/"*.dylib "$P/plugin/NVMTLDriver" "$P/kexts/"*.kext/Contents/MacOS/*; do lipo "$f" -verify_arch x86_64; done
           (cd "$P"; find . -type f ! -name SHA256SUMS -exec shasum -a 256 {} \; > SHA256SUMS)
           ditto -c -k --keepParent "$P" "$RUNNER_TEMP/XeGfx-accelerator.zip"
       - uses: actions/upload-artifact@v4
@@ -187,7 +187,7 @@ jobs:
           find "$P" -type f -exec file {} \; > "$RUNNER_TEMP/file-report.txt"
           cp "$RUNNER_TEMP/file-report.txt" "$P/"
           for f in "$P/lib/"*.dylib "$P/tools/"*; do
-            lipo -verify_arch x86_64 "$f"
+            lipo "$f" -verify_arch x86_64
           done
           (cd "$P"; find . -type f ! -name SHA256SUMS -exec shasum -a 256 {} \; > SHA256SUMS)
           ditto -c -k --keepParent "$P" "$RUNNER_TEMP/XeGfx-vulkan.zip"
